@@ -15,8 +15,9 @@ let ALL_COMICS = [];
 // exactly once per version, automatically, with no other tracking
 // needed. Just edit these two things each time; nothing else to
 // wire up.
-const APP_VERSION = "2026-08-25.1";
+const APP_VERSION = "2026-12-22.1";
 const CHANGELOG_ITEMS = [
+  "Manage Images has a new \"Restore from site\" button that brings your already-deployed images back so you can keep adding to them",
   "Added wallpaper backgrounds — pick one in Settings",
   "Fixed transparent PNGs turning black when uploaded",
   "Fixed wallpaper going stale after other uploads",
@@ -56,17 +57,35 @@ function expandPageRange(range) {
 //    control via file paths — still supported for advanced users).
 // 3. `pageImageRanges` in comics.json (condensed path-based ranges).
 // 4. null — the reader falls back to plain "Page N" placeholders.
-function resolvePageImages(comic) {
-  const uploaded = pageImageURLs(comic.id, effectivePageCount(comic));
-  if (uploaded) return uploaded;
+function staticPageList(comic) {
+  if (Array.isArray(comic.pageImages) && comic.pageImages.length) return comic.pageImages;
+  if (Array.isArray(comic.pageImageRanges)) return comic.pageImageRanges.flatMap(expandPageRange);
+  return [];
+}
 
-  if (Array.isArray(comic.pageImages) && comic.pageImages.length) {
-    return comic.pageImages;
+// How many pages already exist as real files listed in comics.json
+// (highest listed page, ignoring empty slots).
+function staticPageCount(comic) {
+  const list = staticPageList(comic);
+  let highest = -1;
+  list.forEach((p, i) => { if (p) highest = i; });
+  return highest + 1;
+}
+
+// Merges pages stored in this browser with pages already listed in
+// comics.json, page by page, so new uploads add to old ones instead
+// of hiding them.
+function resolvePageImages(comic) {
+  const total = effectivePageCount(comic);
+  const staticList = staticPageList(comic);
+  const merged = [];
+  let hasAny = false;
+  for (let i = 0; i < total; i++) {
+    const url = IMAGE_URLS.get(`${comic.id}:page:${i}`) || staticList[i] || null;
+    if (url) hasAny = true;
+    merged.push(url);
   }
-  if (Array.isArray(comic.pageImageRanges)) {
-    return comic.pageImageRanges.flatMap(expandPageRange);
-  }
-  return null;
+  return hasAny ? merged : null;
 }
 
 const COLOR_NAME_MAP = {
@@ -736,6 +755,8 @@ function openSettings() {
     ...WALLPAPER_SLOTS.map((slot) => ({ id: `wallpaper:${slot}`, label: `Wallpaper ${slot}`, slot })),
   ];
 
+  const syncCode = typeof SyncStore !== "undefined" ? SyncStore.getCode() : null;
+
   document.getElementById("settings-sheet").innerHTML = `
     <div class="sheet-header">
       <div class="sheet-title">SETTINGS</div>
@@ -771,6 +792,30 @@ function openSettings() {
         })
         .join("")}
     </div>
+    <div class="settings-section-label">Sync Across Devices</div>
+    <div class="sync-section">
+      ${
+        syncCode
+          ? `
+        <div class="sync-linked">
+          <div class="sync-code-label">This device is synced with code:</div>
+          <div class="sync-code-display">${escapeHTML(syncCode)}</div>
+          <div class="sync-hint">Enter this same code in Settings on another device to link it too.</div>
+          <button class="sync-btn sync-btn-secondary pressable" id="sync-unlink">Unlink This Device</button>
+        </div>`
+          : `
+        <div class="sync-unlinked">
+          <div class="sync-hint">Link this device to another to keep your reading progress, favorites, and history the same on both.</div>
+          <button class="sync-btn pressable" id="sync-start-new">Start Syncing (New Code)</button>
+          <div class="sync-or">— or —</div>
+          <div class="sync-enter-code-row">
+            <input type="text" id="sync-code-input" placeholder="Enter existing code" maxlength="9" autocapitalize="characters" autocomplete="off">
+            <button class="sync-btn pressable" id="sync-link-existing">Link</button>
+          </div>
+        </div>`
+      }
+      <div class="sync-status" id="sync-status"></div>
+    </div>
     <div class="settings-section-label">About</div>
     <div class="settings-about">
       Buddha's Comic Library collects public domain comics for anyone to read, free, with no paywall.
@@ -778,7 +823,7 @@ function openSettings() {
       and <a href="https://comicbookplus.com" target="_blank" rel="noopener">Comic Book Plus</a>.
     </div>
   `;
-  document.querySelectorAll(".settings-row").forEach((row) => {
+  document.querySelectorAll(".settings-row[data-mode]").forEach((row) => {
     row.addEventListener("click", () => {
       AppearanceStore.set(row.dataset.mode);
       applyAppearance();
@@ -792,8 +837,61 @@ function openSettings() {
       openSettings(); // re-render so the checkmark moves to the new selection
     });
   });
+  wireUpSyncSection();
   document.getElementById("settings-done").addEventListener("click", closeSettings);
   showSheet("settings");
+}
+
+function setSyncStatus(text, isError = false) {
+  const el = document.getElementById("sync-status");
+  if (!el) return;
+  el.textContent = text;
+  el.style.color = isError ? "var(--highlight)" : "var(--text-secondary)";
+}
+
+function wireUpSyncSection() {
+  const startBtn = document.getElementById("sync-start-new");
+  const linkBtn = document.getElementById("sync-link-existing");
+  const unlinkBtn = document.getElementById("sync-unlink");
+
+  if (startBtn) {
+    startBtn.addEventListener("click", async () => {
+      startBtn.disabled = true;
+      setSyncStatus("Starting sync…");
+      const code = await startNewSync();
+      if (code) {
+        openSettings(); // re-render to show the new code
+      } else {
+        setSyncStatus("Sync isn't set up yet — see the developer notes in sync.js.", true);
+        startBtn.disabled = false;
+      }
+    });
+  }
+
+  if (linkBtn) {
+    linkBtn.addEventListener("click", async () => {
+      const input = document.getElementById("sync-code-input");
+      const code = input.value.trim().toUpperCase();
+      if (!code) return;
+      linkBtn.disabled = true;
+      setSyncStatus("Linking…");
+      const success = await linkToExistingCode(code);
+      if (success) {
+        openSettings();
+        renderLibrary(); // reflect any newly-pulled-in progress immediately
+      } else {
+        setSyncStatus("That code wasn't found, or sync isn't set up yet.", true);
+        linkBtn.disabled = false;
+      }
+    });
+  }
+
+  if (unlinkBtn) {
+    unlinkBtn.addEventListener("click", () => {
+      unlinkSync();
+      openSettings();
+    });
+  }
 }
 
 function closeSettings() {
@@ -844,14 +942,14 @@ function allSubcategories() {
 // and the export step. Uses this instead of raw comic.pageCount
 // throughout.
 function effectivePageCount(comic) {
-  return Math.max(comic.pageCount || 0, countUploadedPages(comic.id));
+  return Math.max(comic.pageCount || 0, countUploadedPages(comic.id), staticPageCount(comic));
 }
 
 function renderManageImagesSheet() {
   const rows = ALL_COMICS.map((comic) => {
-    const cover = coverImageURL(comic.id);
+    const cover = coverImageURL(comic.id) || comic.coverImage || null;
     const totalPages = effectivePageCount(comic);
-    const uploadedPages = pageImageURLs(comic.id, totalPages);
+    const uploadedPages = resolvePageImages(comic);
     const uploadedCount = uploadedPages ? uploadedPages.filter(Boolean).length : 0;
     const pageCountLabel = `${uploadedCount} of ${totalPages} pages uploaded`;
 
@@ -970,6 +1068,13 @@ function renderManageImagesSheet() {
       replace data/comics.json in your project before hosting.
     </div>
     <button class="manage-export-btn pressable" id="images-export">${ICONS.upload} Export ZIP</button>
+    <button class="manage-export-btn pressable" id="images-restore" style="margin-top:8px;">${ICONS.image} Restore from site</button>
+    <div class="manage-intro" style="margin-top:6px;">
+      <strong>Restore from site</strong> copies images you already
+      exported and deployed back into this browser, so they show up
+      here and you can keep adding to them. It never overwrites
+      anything already stored here.
+    </div>
     <div class="settings-section-label">Comics</div>
     <div class="manage-list">${rows}</div>
     ${subcategorySection}
@@ -978,6 +1083,7 @@ function renderManageImagesSheet() {
 
   document.getElementById("images-done").addEventListener("click", closeManageImages);
   document.getElementById("images-export").addEventListener("click", exportAsZip);
+  document.getElementById("images-restore").addEventListener("click", restoreFromSite);
 
   document.querySelectorAll(".manage-file-input").forEach((input) => {
     input.addEventListener("change", handleImageFileSelected);
@@ -1083,7 +1189,8 @@ async function handleImageFileSelected(e) {
       // a large comic 30 (or however many) pages at a time actually
       // work: uploading a second batch appends after the first
       // instead of overwriting it.
-      const startIndex = countUploadedPages(comicId);
+      const comicForCount = ALL_COMICS.find((c) => c.id === comicId);
+      const startIndex = Math.max(countUploadedPages(comicId), comicForCount ? staticPageCount(comicForCount) : 0);
       for (let i = 0; i < sorted.length; i++) {
         const pageIndex = startIndex + i;
         // Live progress, since a large batch can genuinely take a
@@ -1135,6 +1242,121 @@ function setManageRowBusy(comicId, statusText) {
 // new comics.json — so once that file replaces the real one in the
 // project and gets hosted, the images are genuinely part of the
 // site and visible to every visitor, not just this browser.
+
+// ---------- Restore deployed images back into this browser ----------
+// Images only live in IndexedDB until exported; after deploying, the
+// real files sit on the site but a different browser/device (or
+// cleared site data) shows nothing in Manage Images. This pulls the
+// deployed files back into IndexedDB so uploads can continue from
+// where they left off. It finds files by the export's naming
+// convention AND by whatever paths comics.json lists.
+
+async function fetchImageBlob(path) {
+  try {
+    const res = await fetch(path, { cache: "no-cache" });
+    if (!res.ok) return null;
+    const blob = await res.blob();
+    // A host that answers missing files with an HTML page is a miss.
+    if (!blob.type.startsWith("image/")) return null;
+    return blob;
+  } catch (e) {
+    return null;
+  }
+}
+
+// Tries a base path (no extension) with common image extensions.
+async function fetchImageBlobAnyExt(basePath) {
+  for (const ext of ["jpg", "jpeg", "png", "webp"]) {
+    const blob = await fetchImageBlob(`${basePath}.${ext}`);
+    if (blob) return blob;
+  }
+  return null;
+}
+
+async function restoreFromSite() {
+  const btn = document.getElementById("images-restore");
+  btn.disabled = true;
+  const setStatus = (t) => { btn.textContent = t; };
+  let restored = 0;
+
+  try {
+    const existing = new Set((await ImageStore.getAllEntries()).map(([k]) => k));
+    const save = async (key, blob) => {
+      await ImageStore.putBlob(key, blob);
+      existing.add(key);
+      restored++;
+    };
+
+    for (const comic of ALL_COMICS) {
+      setStatus(`Restoring ${comic.title}…`);
+
+      // Cover
+      if (!existing.has(`${comic.id}:cover`)) {
+        let blob = comic.coverImage ? await fetchImageBlob(comic.coverImage) : null;
+        if (!blob) blob = await fetchImageBlobAnyExt(`images/covers/${comic.id}`);
+        if (!blob) blob = await fetchImageBlobAnyExt(`images/covers/${comic.id}-cover`);
+        if (!blob) blob = await fetchImageBlobAnyExt(`images/covers/cover-${comic.id}`);
+        if (blob) await save(`${comic.id}:cover`, blob);
+      }
+
+      // Pages: first any paths comics.json lists, then keep probing
+      // the conventional page-N.jpg names past the end of that list.
+      const listed = staticPageList(comic);
+      const BATCH = 6;
+      let index = 0;
+      let done = false;
+      while (!done) {
+        const idxs = [];
+        for (let i = 0; i < BATCH; i++) idxs.push(index + i);
+        const results = await Promise.all(idxs.map(async (i) => {
+          if (existing.has(`${comic.id}:page:${i}`)) return "have";
+          if (listed[i]) {
+            const b1 = await fetchImageBlob(listed[i]);
+            if (b1) return b1;
+          }
+          return await fetchImageBlobAnyExt(`images/pages/${comic.id}/page-${i + 1}`);
+        }));
+        for (let k = 0; k < idxs.length; k++) {
+          const r = results[k];
+          if (r && r !== "have") await save(`${comic.id}:page:${idxs[k]}`, r);
+        }
+        index += BATCH;
+        setStatus(`Restoring ${comic.title}… page ${index}`);
+        // Stop once a whole batch is empty beyond the listed pages.
+        if (results.every((r) => r === null) && index >= listed.length) done = true;
+        if (index > 3000) done = true;
+      }
+
+      // Pages restored one at a time into IndexedDB keep memory low
+      // for big books; tile art for this comic's subcategory next.
+    }
+
+    // Subcategory tile art
+    for (const { category, name } of allSubcategories()) {
+      const key = subcategoryCoverKey(category, name);
+      if (existing.has(key)) continue;
+      const rep = ALL_COMICS.find((c) => c.category === category && c.subcategory === name && c.subcategoryCoverImage);
+      const safe = `subcat-${category}-${name}`.replace(/[^a-z0-9-]+/gi, "-");
+      let blob = rep && rep.subcategoryCoverImage ? await fetchImageBlob(rep.subcategoryCoverImage) : null;
+      if (!blob) blob = await fetchImageBlobAnyExt(`images/covers/${safe}`);
+      if (blob) await save(key, blob);
+    }
+
+    // Wallpapers
+    for (const slot of WALLPAPER_SLOTS) {
+      if (existing.has(wallpaperKey(slot))) continue;
+      const blob = await fetchImageBlobAnyExt(`images/wallpapers/wallpaper-${slot}`);
+      if (blob) await save(wallpaperKey(slot), blob);
+    }
+  } catch (err) {
+    alert("Restore stopped early: " + (err && err.message ? err.message : err));
+  } finally {
+    await loadAllImageURLs();
+    renderManageImagesSheet();
+    alert(restored ? `Restored ${restored} image${restored === 1 ? "" : "s"} from the site.` : "Nothing new to restore — no deployed images were found that this browser was missing.");
+  }
+}
+
 async function exportAsZip() {
   const exportBtn = document.getElementById("images-export");
   exportBtn.textContent = "Building ZIP…";
@@ -1167,6 +1389,7 @@ async function exportAsZip() {
     }
 
     const pagePaths = [];
+    const existingStatic = staticPageList(comic);
     let hasAnyPage = false;
     for (let i = 0; i < totalPages; i++) {
       const blob = blobsByKey.get(`${comic.id}:page:${i}`);
@@ -1176,7 +1399,7 @@ async function exportAsZip() {
         zipEntries.push({ path: `images/pages/${comic.id}/${filename}`, data: await blobToUint8Array(blob) });
         pagePaths.push(`images/pages/${comic.id}/${filename}`);
       } else {
-        pagePaths.push(null);
+        pagePaths.push(existingStatic[i] || null);
       }
     }
     if (hasAnyPage) {
@@ -1450,6 +1673,17 @@ async function init() {
 
   await loadComics();
   await loadAllImageURLs();
+
+  // If this device is linked to a sync code, pick up whatever the
+  // OTHER device most recently saved before rendering anything —
+  // otherwise this device would keep showing its own last-known
+  // state until something changed locally and triggered a push.
+  // Silently does nothing if sync isn't linked/configured.
+  const linkedCode = typeof SyncStore !== "undefined" ? SyncStore.getCode() : null;
+  if (linkedCode && typeof pullProgressFromCloud === "function") {
+    const cloudProgress = await pullProgressFromCloud(linkedCode);
+    if (cloudProgress !== null) ProgressStore._writeAll(cloudProgress);
+  }
   applyWallpaper();
 
   document.getElementById("btn-menu").addEventListener("click", toggleMenu);

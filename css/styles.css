@@ -868,6 +868,95 @@ a {
   text-align: center;
 }
 
+/* ---------- Sync section (Settings) ---------- */
+
+.sync-section {
+  margin: 0 16px 20px;
+  background: var(--surface);
+  border-radius: 10px;
+  padding: 16px;
+}
+
+.sync-hint {
+  font-size: 13px;
+  color: var(--text-secondary);
+  line-height: 1.5;
+  margin-bottom: 12px;
+}
+
+.sync-code-label {
+  font-size: 13px;
+  color: var(--text-secondary);
+  margin-bottom: 6px;
+}
+
+.sync-code-display {
+  font-size: 22px;
+  font-weight: 800;
+  letter-spacing: 2px;
+  color: var(--accent);
+  margin-bottom: 10px;
+  font-family: ui-monospace, monospace;
+}
+
+.sync-btn {
+  display: block;
+  width: 100%;
+  text-align: center;
+  padding: 11px;
+  border-radius: 8px;
+  background: var(--accent);
+  color: var(--background);
+  font-weight: 700;
+  font-size: 14px;
+}
+
+.sync-btn:disabled {
+  opacity: 0.6;
+}
+
+.sync-btn-secondary {
+  background: transparent;
+  border: 1.5px solid var(--highlight);
+  color: var(--highlight);
+}
+
+.sync-or {
+  text-align: center;
+  font-size: 12px;
+  color: var(--text-secondary);
+  margin: 12px 0;
+}
+
+.sync-enter-code-row {
+  display: flex;
+  gap: 8px;
+}
+
+.sync-enter-code-row input {
+  flex: 1;
+  min-width: 0;
+  padding: 10px 12px;
+  border-radius: 8px;
+  background: var(--background);
+  color: var(--text-primary);
+  font-size: 14px;
+  font-family: ui-monospace, monospace;
+  text-transform: uppercase;
+}
+
+.sync-enter-code-row .sync-btn {
+  width: auto;
+  flex: 0 0 auto;
+  padding: 10px 18px;
+}
+
+.sync-status {
+  font-size: 12.5px;
+  margin-top: 10px;
+  min-height: 1em;
+}
+
 .settings-about {
   padding: 0 16px 30px;
   font-size: 13px;

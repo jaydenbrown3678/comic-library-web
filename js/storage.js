@@ -22,6 +22,7 @@ const ProgressStore = {
 
   _writeAll(data) {
     localStorage.setItem(STORAGE_KEY, JSON.stringify(data));
+    if (typeof scheduleCloudPush === "function") scheduleCloudPush();
   },
 
   _entry(comicID) {
