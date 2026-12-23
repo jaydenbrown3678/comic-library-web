@@ -1264,15 +1264,6 @@ async function fetchImageBlob(path) {
   }
 }
 
-// Tries a base path (no extension) with common image extensions.
-async function fetchImageBlobAnyExt(basePath) {
-  for (const ext of ["jpg", "jpeg", "png", "webp"]) {
-    const blob = await fetchImageBlob(`${basePath}.${ext}`);
-    if (blob) return blob;
-  }
-  return null;
-}
-
 async function restoreFromSite() {
   const btn = document.getElementById("images-restore");
   btn.disabled = true;
@@ -1292,11 +1283,11 @@ async function restoreFromSite() {
 
       // Cover
       if (!existing.has(`${comic.id}:cover`)) {
-        let blob = comic.coverImage ? await fetchImageBlob(comic.coverImage) : null;
-        if (!blob) blob = await fetchImageBlobAnyExt(`images/covers/${comic.id}`);
-        if (!blob) blob = await fetchImageBlobAnyExt(`images/covers/${comic.id}-cover`);
-        if (!blob) blob = await fetchImageBlobAnyExt(`images/covers/cover-${comic.id}`);
-        if (blob) await save(`${comic.id}:cover`, blob);
+        const paths = [comic.coverImage, `images/covers/${comic.id}.jpg`].filter(Boolean);
+        for (const path of paths) {
+          const blob = await fetchImageBlob(path);
+          if (blob) { await save(`${comic.id}:cover`, blob); break; }
+        }
       }
 
       // Pages: first any paths comics.json lists, then keep probing
@@ -1310,11 +1301,12 @@ async function restoreFromSite() {
         for (let i = 0; i < BATCH; i++) idxs.push(index + i);
         const results = await Promise.all(idxs.map(async (i) => {
           if (existing.has(`${comic.id}:page:${i}`)) return "have";
-          if (listed[i]) {
-            const b1 = await fetchImageBlob(listed[i]);
-            if (b1) return b1;
+          const candidates = [listed[i], `images/pages/${comic.id}/page-${i + 1}.jpg`].filter(Boolean);
+          for (const path of candidates) {
+            const blob = await fetchImageBlob(path);
+            if (blob) return blob;
           }
-          return await fetchImageBlobAnyExt(`images/pages/${comic.id}/page-${i + 1}`);
+          return null;
         }));
         for (let k = 0; k < idxs.length; k++) {
           const r = results[k];
@@ -1337,15 +1329,17 @@ async function restoreFromSite() {
       if (existing.has(key)) continue;
       const rep = ALL_COMICS.find((c) => c.category === category && c.subcategory === name && c.subcategoryCoverImage);
       const safe = `subcat-${category}-${name}`.replace(/[^a-z0-9-]+/gi, "-");
-      let blob = rep && rep.subcategoryCoverImage ? await fetchImageBlob(rep.subcategoryCoverImage) : null;
-      if (!blob) blob = await fetchImageBlobAnyExt(`images/covers/${safe}`);
-      if (blob) await save(key, blob);
+      const paths = [rep && rep.subcategoryCoverImage, `images/covers/${safe}.jpg`].filter(Boolean);
+      for (const path of paths) {
+        const blob = await fetchImageBlob(path);
+        if (blob) { await save(key, blob); break; }
+      }
     }
 
     // Wallpapers
     for (const slot of WALLPAPER_SLOTS) {
       if (existing.has(wallpaperKey(slot))) continue;
-      const blob = await fetchImageBlobAnyExt(`images/wallpapers/wallpaper-${slot}`);
+      const blob = await fetchImageBlob(`images/wallpapers/wallpaper-${slot}.jpg`);
       if (blob) await save(wallpaperKey(slot), blob);
     }
   } catch (err) {

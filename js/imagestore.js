@@ -109,11 +109,31 @@ function openImageDB() {
   return dbPromise;
 }
 
+// Images restored from the deployed site are already hosted, so
+// Export ZIP skips their file data (keeping the ZIP small) and just
+// references the path they came from. Maps storage key -> site path.
+// A fresh upload to the same key removes it, so new work still exports.
+const RestoredStore = {
+  KEY: "comicLibrary.restoredImages",
+  all() {
+    try { return JSON.parse(localStorage.getItem(this.KEY)) || {}; } catch (e) { return {}; }
+  },
+  set(key, path) {
+    const m = this.all(); m[key] = path;
+    try { localStorage.setItem(this.KEY, JSON.stringify(m)); } catch (e) {}
+  },
+  remove(key) {
+    const m = this.all();
+    if (key in m) { delete m[key]; try { localStorage.setItem(this.KEY, JSON.stringify(m)); } catch (e) {} }
+  },
+};
+
 const ImageStore = {
   // Cover key: "<comicId>:cover"
   // Page key:  "<comicId>:page:<index>" (0-based)
 
   async putBlob(key, blob) {
+    RestoredStore.remove(key);
     const db = await openImageDB();
     return new Promise((resolve, reject) => {
       const tx = db.transaction(STORE_NAME, "readwrite");
@@ -124,6 +144,7 @@ const ImageStore = {
   },
 
   async deleteKey(key) {
+    RestoredStore.remove(key);
     const db = await openImageDB();
     return new Promise((resolve, reject) => {
       const tx = db.transaction(STORE_NAME, "readwrite");
@@ -140,6 +161,7 @@ const ImageStore = {
     const keysToDelete = all
       .map(([key]) => key)
       .filter((key) => key === `${comicId}:cover` || key.startsWith(`${comicId}:page:`));
+    keysToDelete.forEach((key) => RestoredStore.remove(key));
     const tx = db.transaction(STORE_NAME, "readwrite");
     keysToDelete.forEach((key) => tx.objectStore(STORE_NAME).delete(key));
     return new Promise((resolve, reject) => {
@@ -149,6 +171,26 @@ const ImageStore = {
   },
 
   // Returns every [key, blob] pair currently stored.
+  // Lightweight alternatives to getAllEntries() for big libraries:
+  // list keys only, then read one blob at a time when needed.
+  async getAllKeys() {
+    const db = await openImageDB();
+    return new Promise((resolve, reject) => {
+      const req = db.transaction(STORE_NAME, "readonly").objectStore(STORE_NAME).getAllKeys();
+      req.onsuccess = () => resolve(req.result);
+      req.onerror = () => reject(req.error);
+    });
+  },
+
+  async getBlob(key) {
+    const db = await openImageDB();
+    return new Promise((resolve, reject) => {
+      const req = db.transaction(STORE_NAME, "readonly").objectStore(STORE_NAME).get(key);
+      req.onsuccess = () => resolve(req.result || null);
+      req.onerror = () => reject(req.error);
+    });
+  },
+
   async getAllEntries() {
     const db = await openImageDB();
     return new Promise((resolve, reject) => {
