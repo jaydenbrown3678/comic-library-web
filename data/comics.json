@@ -7174,5 +7174,18 @@
       "images/pages/Ultimate-Spider-Man-2002-6/page-23.jpg",
       "images/pages/Ultimate-Spider-Man-2002-6/page-24.jpg"
     ]
+  },
+  {
+    "id": "Avengers-Hickman-Omnibus-2023",
+    "title": "Avengers by Jonathan Hickman Omnibus Vol. 1 – 2",
+    "author": "Jonathan Hickman",
+    "year": 2023,
+    "synopsis": "Jonathan Hickman's complete Avengers saga in one collection. As threats to Earth mount, the Avengers expand while Tony Stark secretly works with the Illuminati to prevent the collapse of reality. This omnibus collects the full run, from the Avengers World's formation through the Incursion crisis and the end of all things.",
+    "category": "Marvel",
+    "categoryColor": "red",
+    "subcategory": "Avengers",
+    "pageCount": 1174,
+    "isSubcategoryCover": true,
+    "subcategoryCoverImage": "images/covers/subcat-Marvel-Avengers.jpg"
   }
 ]
