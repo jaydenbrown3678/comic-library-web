@@ -1232,3 +1232,11 @@ a {
 @media (max-width: 480px) {
   .cover-outline { border-radius: var(--corner-radius); }
 }
+
+/* Two-page reading mode */
+.reader-page-img[data-spread] {
+  max-width: min(100%, 1100px);
+}
+.icon-button.active {
+  color: var(--accent);
+}

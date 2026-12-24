@@ -15,8 +15,9 @@ let ALL_COMICS = [];
 // exactly once per version, automatically, with no other tracking
 // needed. Just edit these two things each time; nothing else to
 // wire up.
-const APP_VERSION = "2026-12-22.1";
+const APP_VERSION = "2026-12-24.1";
 const CHANGELOG_ITEMS = [
+  "New two-page reading mode — tap the book icon at the top of the reader to see pages side by side",
   "Manage Images has a new \"Restore from site\" button that brings your already-deployed images back so you can keep adding to them",
   "Added wallpaper backgrounds — pick one in Settings",
   "Fixed transparent PNGs turning black when uploaded",
@@ -403,10 +404,61 @@ function attachContinueReadingHandlers() {
 
 // ---------- Reader ----------
 
+// Reader layout preference: one page at a time, or two side by side
+// like an open book (page 1 alone as the cover, then 2-3, 4-5, ...).
+const ReaderPrefs = {
+  KEY: "comicLibrary.readerSpread",
+  getSpread() {
+    try { return localStorage.getItem(this.KEY) === "1"; } catch (e) { return false; }
+  },
+  setSpread(on) {
+    try { localStorage.setItem(this.KEY, on ? "1" : "0"); } catch (e) {}
+  },
+};
+
+function loadImageElement(src) {
+  return new Promise((resolve) => {
+    const im = new Image();
+    im.onload = () => resolve(im);
+    im.onerror = () => resolve(null);
+    im.src = src;
+  });
+}
+
+// Joins two page images into one wide image (left page, right page)
+// and returns a blob URL. Using ONE image per spread means the
+// existing pinch / double-tap zoom and swipe paging work unchanged.
+// A missing page is drawn as a blank half so the other still shows.
+async function composeSpreadURL(srcA, srcB) {
+  const [a, b] = await Promise.all([srcA ? loadImageElement(srcA) : null, srcB ? loadImageElement(srcB) : null]);
+  const MAX_H = 1600;
+  const refH = Math.max((a && a.naturalHeight) || 0, (b && b.naturalHeight) || 0) || 1200;
+  const H = Math.min(refH, MAX_H);
+  const wOf = (im) => (im ? Math.round(im.naturalWidth * (H / im.naturalHeight)) : Math.round(H * 0.66));
+  const wA = wOf(a);
+  const wB = wOf(b);
+  const canvas = document.createElement("canvas");
+  canvas.width = wA + wB;
+  canvas.height = H;
+  const ctx = canvas.getContext("2d");
+  ctx.fillStyle = "#111";
+  ctx.fillRect(0, 0, canvas.width, H);
+  if (a) ctx.drawImage(a, 0, 0, wA, H);
+  if (b) ctx.drawImage(b, wA, 0, wB, H);
+  const blob = await new Promise((r) => canvas.toBlob(r, "image/jpeg", 0.85));
+  canvas.width = canvas.height = 0;
+  return blob ? URL.createObjectURL(blob) : null;
+}
+
 function openReader(comicId) {
   const comic = ALL_COMICS.find((c) => c.id === comicId);
   if (!comic) return;
   currentReaderComic = comic;
+  const existingView = document.getElementById("reader-view");
+  if (existingView._handleReaderKeydown) {
+    document.removeEventListener("keydown", existingView._handleReaderKeydown);
+    existingView._handleReaderKeydown = null;
+  }
   // Uses whichever is higher: what comics.json originally declared,
   // or however many pages are actually uploaded — so a comic added
   // in batches (e.g. 30 pages at a time) is fully readable even
@@ -417,11 +469,28 @@ function openReader(comicId) {
   // Covers reopening a comic that was already left on its last page
   // in a previous session — this path never goes through goToPage(),
   // so it needs the same completion check applied here too.
-  if (currentReaderPage === totalPages - 1) {
+  // A "slide" is what's on screen at once: one page, or in two-page
+  // mode a pair (the cover stays alone, then 2-3, 4-5, ...).
+  const spread = ReaderPrefs.getSpread() && totalPages > 1;
+  const slides = [];
+  if (spread) {
+    slides.push([0]);
+    for (let p = 1; p < totalPages; p += 2) slides.push(p + 1 < totalPages ? [p, p + 1] : [p]);
+  } else {
+    for (let p = 0; p < totalPages; p++) slides.push([p]);
+  }
+  const slideCount = slides.length;
+  const slideOfPage = (p) => (spread ? Math.ceil(p / 2) : p);
+  let currentSlide = slideOfPage(currentReaderPage);
+  const counterText = (s) => {
+    const pg = slides[s];
+    return pg.length === 2 ? `PAGES ${pg[0] + 1}–${pg[1] + 1} OF ${totalPages}` : `PAGE ${pg[0] + 1} OF ${totalPages}`;
+  };
+
+  if (currentSlide === slideCount - 1) {
     ProgressStore.markCompleted(comicId);
   }
 
-  const pages = Array.from({ length: totalPages }, (_, i) => i);
   const resolvedPageImages = resolvePageImages(comic);
   const view = document.getElementById("reader-view");
   view.innerHTML = `
@@ -429,6 +498,7 @@ function openReader(comicId) {
       <button class="icon-button pressable" id="reader-close">${ICONS.chevronLeft}</button>
       <div class="reader-nav-title">${escapeHTML(comic.title)}</div>
       <div class="reader-nav-actions">
+        <button class="icon-button pressable ${spread ? "active" : ""}" id="reader-spread" title="Two-page view" aria-label="Two-page view">${ICONS.spread}</button>
         <button class="icon-button pressable" id="reader-zoom-out">${ICONS.zoomOut}</button>
         <button class="icon-button pressable" id="reader-zoom-in">${ICONS.zoomIn}</button>
         <button class="icon-button pressable" id="reader-info">${ICONS.info}</button>
@@ -437,8 +507,17 @@ function openReader(comicId) {
     </div>
     <div class="reader-page-stage" id="reader-stage">
       <div class="reader-track" id="reader-track">
-        ${pages
-          .map((p) => {
+        ${slides
+          .map((slidePages) => {
+            if (slidePages.length === 2) {
+              const [a, b] = slidePages;
+              const hasAny = resolvedPageImages && (resolvedPageImages[a] || resolvedPageImages[b]);
+              const content = hasAny
+                ? `<img class="reader-page-img" data-spread="${a},${b}" alt="Pages ${a + 1}–${b + 1}">`
+                : `<div class="reader-page-content">Pages ${a + 1}–${b + 1}</div>`;
+              return `<div class="reader-page">${content}</div>`;
+            }
+            const p = slidePages[0];
             const src = resolvedPageImages && resolvedPageImages[p];
             // data-src, not src — the actual image isn't loaded until
             // loadNearbyPageImages() assigns it, once this page is
@@ -454,7 +533,7 @@ function openReader(comicId) {
           .join("")}
       </div>
     </div>
-    <div class="reader-counter" id="reader-counter">PAGE ${currentReaderPage + 1} OF ${totalPages}</div>
+    <div class="reader-counter" id="reader-counter">${counterText(currentSlide)}</div>
     <button class="reader-arrow reader-arrow-left" id="reader-arrow-left" aria-label="Previous page">${ICONS.chevronLeft}</button>
     <button class="reader-arrow reader-arrow-right" id="reader-arrow-right" aria-label="Next page">${ICONS.chevronRight}</button>
   `;
@@ -486,6 +565,23 @@ function openReader(comicId) {
       if (!img) return;
       const withinWindow = i >= centerPage - LOAD_WINDOW && i <= centerPage + LOAD_WINDOW;
 
+      if (img.dataset.spread) {
+        // Two-page slide: build the joined image when it comes into
+        // range, and free it (revoke the blob) when it goes out.
+        const [a, b] = img.dataset.spread.split(",").map(Number);
+        if (withinWindow && !img.getAttribute("src") && !img._composing) {
+          img._composing = true;
+          composeSpreadURL(resolvedPageImages && resolvedPageImages[a], resolvedPageImages && resolvedPageImages[b])
+            .then((url) => { if (url) { img._blobURL = url; img.src = url; } })
+            .finally(() => { img._composing = false; });
+        } else if (!withinWindow && img._blobURL) {
+          img.removeAttribute("src");
+          URL.revokeObjectURL(img._blobURL);
+          img._blobURL = null;
+        }
+        return;
+      }
+
       if (withinWindow) {
         if (img.dataset.src) {
           img.src = img.dataset.src;
@@ -503,7 +599,7 @@ function openReader(comicId) {
   }
 
   const stage = document.getElementById("reader-stage");
-  loadNearbyPageImages(currentReaderPage);
+  loadNearbyPageImages(currentSlide);
 
   document.querySelectorAll(".reader-page-img").forEach((img) => {
     // Images may still be loading; either way this is safe to call
@@ -516,26 +612,27 @@ function openReader(comicId) {
   const arrowRight = document.getElementById("reader-arrow-right");
 
   function updateArrowStates() {
-    arrowLeft.classList.toggle("reader-arrow-disabled", currentReaderPage === 0);
-    arrowRight.classList.toggle("reader-arrow-disabled", currentReaderPage === totalPages - 1);
+    arrowLeft.classList.toggle("reader-arrow-disabled", currentSlide === 0);
+    arrowRight.classList.toggle("reader-arrow-disabled", currentSlide === slideCount - 1);
   }
 
   function goToPage(newPage) {
-    const previousImg = stage.querySelectorAll(".reader-page")[currentReaderPage]?.querySelector(".reader-page-img");
-    const leavingPageIndex = currentReaderPage;
+    const previousImg = stage.querySelectorAll(".reader-page")[currentSlide]?.querySelector(".reader-page-img");
+    const leavingPageIndex = currentSlide;
 
-    currentReaderPage = newPage;
-    ProgressStore.updateLastPage(comicId, newPage);
+    currentSlide = newPage; // newPage is a slide index
+    currentReaderPage = slides[newPage][0];
+    ProgressStore.updateLastPage(comicId, currentReaderPage);
     // Reaching the last page is exactly the threshold that already
     // removes a comic from Continue Reading (see continueReadingItems)
     // — without this, that removal happened but nothing ever actually
     // marked it completed, so it silently vanished from Continue
     // Reading without ever appearing in History either, unless the
     // checkmark button was tapped by hand.
-    if (newPage === totalPages - 1) {
+    if (newPage === slideCount - 1) {
       ProgressStore.markCompleted(comicId);
     }
-    document.getElementById("reader-counter").textContent = `PAGE ${newPage + 1} OF ${totalPages}`;
+    document.getElementById("reader-counter").textContent = counterText(newPage);
     pagingController.goToPage(newPage, true);
     updateArrowStates();
 
@@ -550,7 +647,7 @@ function openReader(comicId) {
       // If a quick back-and-forth navigation means the user is once
       // again looking at this same page, leave its zoom alone rather
       // than resetting a page they're actively viewing.
-      if (currentReaderPage !== leavingPageIndex) {
+      if (currentSlide !== leavingPageIndex) {
         previousImg?._resetReaderZoom?.();
       }
     }, 300);
@@ -566,18 +663,18 @@ function openReader(comicId) {
     });
   }
 
-  const pagingController = setupReaderPaging(stage, track, totalPages, {
-    getCurrentPage: () => currentReaderPage,
+  const pagingController = setupReaderPaging(stage, track, slideCount, {
+    getCurrentPage: () => currentSlide,
     onPageChange: goToPage,
   });
-  pagingController.goToPage(currentReaderPage, false);
+  pagingController.goToPage(currentSlide, false);
   updateArrowStates();
 
   arrowLeft.addEventListener("click", () => {
-    if (currentReaderPage > 0) goToPage(currentReaderPage - 1);
+    if (currentSlide > 0) goToPage(currentSlide - 1);
   });
   arrowRight.addEventListener("click", () => {
-    if (currentReaderPage < totalPages - 1) goToPage(currentReaderPage + 1);
+    if (currentSlide < slideCount - 1) goToPage(currentSlide + 1);
   });
 
   // Left/right arrow keys turn pages too, for anyone reading on a
@@ -586,11 +683,11 @@ function openReader(comicId) {
   // whichever way you're navigating. Removed again in closeReader,
   // so this listener doesn't keep firing once you've left the reader.
   function handleReaderKeydown(e) {
-    if (e.key === "ArrowRight" && currentReaderPage < totalPages - 1) {
-      goToPage(currentReaderPage + 1);
+    if (e.key === "ArrowRight" && currentSlide < slideCount - 1) {
+      goToPage(currentSlide + 1);
       showReaderControls();
-    } else if (e.key === "ArrowLeft" && currentReaderPage > 0) {
-      goToPage(currentReaderPage - 1);
+    } else if (e.key === "ArrowLeft" && currentSlide > 0) {
+      goToPage(currentSlide - 1);
       showReaderControls();
     }
   }
@@ -653,10 +750,15 @@ function openReader(comicId) {
     e.currentTarget.innerHTML = ProgressStore.isFavorite(comicId) ? ICONS.star : ICONS.starOutline;
   });
   document.getElementById("reader-info").addEventListener("click", () => showInfoCard(comic));
+  document.getElementById("reader-spread").addEventListener("click", () => {
+    // Switch layout in place, staying on the same page.
+    ReaderPrefs.setSpread(!spread);
+    openReader(comicId);
+  });
 
   const zoomStep = 0.75;
   function currentPageImage() {
-    return stage.querySelectorAll(".reader-page")[currentReaderPage]?.querySelector(".reader-page-img");
+    return stage.querySelectorAll(".reader-page")[currentSlide]?.querySelector(".reader-page-img");
   }
   document.getElementById("reader-zoom-in").addEventListener("click", () => {
     currentPageImage()?._stepReaderZoom?.(zoomStep);
@@ -1068,6 +1170,9 @@ function renderManageImagesSheet() {
       replace data/comics.json in your project before hosting.
     </div>
     <button class="manage-export-btn pressable" id="images-export">${ICONS.upload} Export ZIP</button>
+    <label class="manage-intro" style="display:block;margin-top:6px;"><input type="checkbox" id="export-compress" checked> Compress images on export (smaller files)</label>
+    <label class="manage-intro" style="display:block;margin-top:6px;"><input type="checkbox" id="export-split" checked> Split into several smaller ZIPs (uncheck for one single ZIP — fine for normal batches, may fail on a huge library)</label>
+    <button class="manage-export-btn pressable" id="images-export-all" style="margin-top:8px;">${ICONS.upload} Export everything (compressed, in parts)</button>
     <button class="manage-export-btn pressable" id="images-restore" style="margin-top:8px;">${ICONS.image} Restore from site</button>
     <div class="manage-intro" style="margin-top:6px;">
       <strong>Restore from site</strong> copies images you already
@@ -1082,7 +1187,10 @@ function renderManageImagesSheet() {
   `;
 
   document.getElementById("images-done").addEventListener("click", closeManageImages);
-  document.getElementById("images-export").addEventListener("click", exportAsZip);
+  document.getElementById("images-export").addEventListener("click", () => exportAsZip(false));
+  document.getElementById("images-export-all").addEventListener("click", () => {
+    if (confirm("Re-compress and export EVERYTHING in this browser, split into several ZIPs? Use this once to shrink the whole library.")) exportAsZip(true);
+  });
   document.getElementById("images-restore").addEventListener("click", restoreFromSite);
 
   document.querySelectorAll(".manage-file-input").forEach((input) => {
@@ -1251,6 +1359,7 @@ function setManageRowBusy(comicId, statusText) {
 // where they left off. It finds files by the export's naming
 // convention AND by whatever paths comics.json lists.
 
+let lastFetchedPath = null;
 async function fetchImageBlob(path) {
   try {
     const res = await fetch(path, { cache: "no-cache" });
@@ -1258,10 +1367,20 @@ async function fetchImageBlob(path) {
     const blob = await res.blob();
     // A host that answers missing files with an HTML page is a miss.
     if (!blob.type.startsWith("image/")) return null;
+    blob._sitePath = path;
     return blob;
   } catch (e) {
     return null;
   }
+}
+
+// Tries a base path (no extension) with common image extensions.
+async function fetchImageBlobAnyExt(basePath) {
+  for (const ext of ["jpg", "jpeg", "png", "webp"]) {
+    const blob = await fetchImageBlob(`${basePath}.${ext}`);
+    if (blob) return blob;
+  }
+  return null;
 }
 
 async function restoreFromSite() {
@@ -1272,8 +1391,9 @@ async function restoreFromSite() {
 
   try {
     const existing = new Set((await ImageStore.getAllEntries()).map(([k]) => k));
-    const save = async (key, blob) => {
+    const save = async (key, blob, path) => {
       await ImageStore.putBlob(key, blob);
+      if (path) RestoredStore.set(key, path);
       existing.add(key);
       restored++;
     };
@@ -1283,11 +1403,11 @@ async function restoreFromSite() {
 
       // Cover
       if (!existing.has(`${comic.id}:cover`)) {
-        const paths = [comic.coverImage, `images/covers/${comic.id}.jpg`].filter(Boolean);
-        for (const path of paths) {
-          const blob = await fetchImageBlob(path);
-          if (blob) { await save(`${comic.id}:cover`, blob); break; }
-        }
+        let blob = comic.coverImage ? await fetchImageBlob(comic.coverImage) : null;
+        if (!blob) blob = await fetchImageBlobAnyExt(`images/covers/${comic.id}`);
+        if (!blob) blob = await fetchImageBlobAnyExt(`images/covers/${comic.id}-cover`);
+        if (!blob) blob = await fetchImageBlobAnyExt(`images/covers/cover-${comic.id}`);
+        if (blob) await save(`${comic.id}:cover`, blob, blob._sitePath);
       }
 
       // Pages: first any paths comics.json lists, then keep probing
@@ -1301,16 +1421,15 @@ async function restoreFromSite() {
         for (let i = 0; i < BATCH; i++) idxs.push(index + i);
         const results = await Promise.all(idxs.map(async (i) => {
           if (existing.has(`${comic.id}:page:${i}`)) return "have";
-          const candidates = [listed[i], `images/pages/${comic.id}/page-${i + 1}.jpg`].filter(Boolean);
-          for (const path of candidates) {
-            const blob = await fetchImageBlob(path);
-            if (blob) return blob;
+          if (listed[i]) {
+            const b1 = await fetchImageBlob(listed[i]);
+            if (b1) return b1;
           }
-          return null;
+          return await fetchImageBlobAnyExt(`images/pages/${comic.id}/page-${i + 1}`);
         }));
         for (let k = 0; k < idxs.length; k++) {
           const r = results[k];
-          if (r && r !== "have") await save(`${comic.id}:page:${idxs[k]}`, r);
+          if (r && r !== "have") await save(`${comic.id}:page:${idxs[k]}`, r, r._sitePath);
         }
         index += BATCH;
         setStatus(`Restoring ${comic.title}… page ${index}`);
@@ -1329,18 +1448,16 @@ async function restoreFromSite() {
       if (existing.has(key)) continue;
       const rep = ALL_COMICS.find((c) => c.category === category && c.subcategory === name && c.subcategoryCoverImage);
       const safe = `subcat-${category}-${name}`.replace(/[^a-z0-9-]+/gi, "-");
-      const paths = [rep && rep.subcategoryCoverImage, `images/covers/${safe}.jpg`].filter(Boolean);
-      for (const path of paths) {
-        const blob = await fetchImageBlob(path);
-        if (blob) { await save(key, blob); break; }
-      }
+      let blob = rep && rep.subcategoryCoverImage ? await fetchImageBlob(rep.subcategoryCoverImage) : null;
+      if (!blob) blob = await fetchImageBlobAnyExt(`images/covers/${safe}`);
+      if (blob) await save(key, blob, blob._sitePath);
     }
 
     // Wallpapers
     for (const slot of WALLPAPER_SLOTS) {
       if (existing.has(wallpaperKey(slot))) continue;
-      const blob = await fetchImageBlob(`images/wallpapers/wallpaper-${slot}.jpg`);
-      if (blob) await save(wallpaperKey(slot), blob);
+      const blob = await fetchImageBlobAnyExt(`images/wallpapers/wallpaper-${slot}`);
+      if (blob) await save(wallpaperKey(slot), blob, blob._sitePath);
     }
   } catch (err) {
     alert("Restore stopped early: " + (err && err.message ? err.message : err));
@@ -1351,26 +1468,93 @@ async function restoreFromSite() {
   }
 }
 
-async function exportAsZip() {
+// Re-encodes an image smaller (max side + JPEG quality). Keeps the
+// original if re-encoding somehow made it bigger.
+async function recompressBlob(blob, maxDim = 1400, quality = 0.7) {
+  try {
+    const bmp = await createImageBitmap(blob);
+    const scale = Math.min(1, maxDim / Math.max(bmp.width, bmp.height));
+    const w = Math.max(1, Math.round(bmp.width * scale));
+    const h = Math.max(1, Math.round(bmp.height * scale));
+    const canvas = document.createElement("canvas");
+    canvas.width = w; canvas.height = h;
+    const ctx = canvas.getContext("2d");
+    ctx.fillStyle = "#fff"; ctx.fillRect(0, 0, w, h);
+    ctx.drawImage(bmp, 0, 0, w, h);
+    if (bmp.close) bmp.close();
+    const out = await new Promise((r) => canvas.toBlob(r, "image/jpeg", quality));
+    canvas.width = canvas.height = 0;
+    return out && out.size < blob.size ? out : blob;
+  } catch (e) {
+    return blob;
+  }
+}
+
+// includeAll=false: only images not already deployed (small, normal).
+// includeAll=true: everything in this browser, re-compressed — use to
+// shrink the whole library. Either way the output is split into
+// several ZIPs (~120 MB each) so no single file gets huge.
+async function exportAsZip(includeAll = false) {
   const exportBtn = document.getElementById("images-export");
-  exportBtn.textContent = "Building ZIP…";
+  const allBtn = document.getElementById("images-export-all");
   exportBtn.disabled = true;
+  if (allBtn) allBtn.disabled = true;
+  const COMPRESS = document.getElementById("export-compress") ? document.getElementById("export-compress").checked : true;
+  const splitBox = document.getElementById("export-split");
+  const PART_LIMIT = splitBox && !splitBox.checked ? Infinity : 120 * 1024 * 1024;
+  let zipEntries = [];
+  let partBytes = 0;
+  let partNumber = 0;
 
-  const zipEntries = [];
+  async function flushPart(isLast) {
+    if (!zipEntries.length) return;
+    partNumber++;
+    exportBtn.textContent = `Building part ${partNumber}…`;
+    const zipBlob = await createZipBlob(zipEntries);
+    const url = URL.createObjectURL(zipBlob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = isLast && partNumber === 1 ? "comic-library-export.zip" : `comic-library-export-part-${partNumber}.zip`;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    // Give the browser a moment before the next download starts.
+    await new Promise((r) => setTimeout(r, 1500));
+    URL.revokeObjectURL(url);
+    zipEntries = [];
+    partBytes = 0;
+  }
 
-  // Fetch every stored blob once, up front, instead of re-querying
-  // IndexedDB per image — much faster with a large library.
-  const allEntries = await ImageStore.getAllEntries();
-  const blobsByKey = new Map(allEntries);
+  async function addImage(path, blob) {
+    const finalBlob = COMPRESS ? await recompressBlob(blob) : blob;
+    const data = await blobToUint8Array(finalBlob);
+    zipEntries.push({ path, data });
+    partBytes += data.length;
+    if (partBytes >= PART_LIMIT) await flushPart(false);
+  }
+
+  // Read one blob at a time instead of loading the whole library
+  // into memory.
+  const storedKeys = new Set(await ImageStore.getAllKeys());
+  const blobsByKey = {
+    get: (key) => (storedKeys.has(key) ? ImageStore.getBlob(key) : null),
+  };
+  // "Deployed" = restored from the site, OR already listed in
+  // comics.json. Those are skipped in the normal export, so only
+  // genuinely new images go into the ZIP.
+  const deployedPath = (key, listedPath) => (includeAll ? null : RestoredStore.all()[key] || listedPath || null);
 
   const updatedComics = [];
   for (const comic of ALL_COMICS) {
     const updated = { ...comic };
 
-    const coverBlob = blobsByKey.get(`${comic.id}:cover`);
-    if (coverBlob) {
+        const coverBlob = await blobsByKey.get(`${comic.id}:cover`);
+    if (coverBlob && deployedPath(`${comic.id}:cover`, comic.coverImage)) {
+      // Already deployed — reference it, don't re-pack it.
+      updated.coverImage = deployedPath(`${comic.id}:cover`, comic.coverImage);
+    } else if (coverBlob) {
       const filename = `${comic.id}.jpg`;
-      zipEntries.push({ path: `images/covers/${filename}`, data: await blobToUint8Array(coverBlob) });
+      await addImage(`images/covers/${filename}`, coverBlob);
       updated.coverImage = `images/covers/${filename}`;
     }
 
@@ -1386,11 +1570,16 @@ async function exportAsZip() {
     const existingStatic = staticPageList(comic);
     let hasAnyPage = false;
     for (let i = 0; i < totalPages; i++) {
-      const blob = blobsByKey.get(`${comic.id}:page:${i}`);
-      if (blob) {
+      const hasStored = storedKeys.has(`${comic.id}:page:${i}`);
+      const pageDeployed = deployedPath(`${comic.id}:page:${i}`, existingStatic[i]);
+      const blob = hasStored && !pageDeployed ? await blobsByKey.get(`${comic.id}:page:${i}`) : null;
+      if (hasStored && pageDeployed) {
+        hasAnyPage = true;
+        pagePaths.push(pageDeployed);
+      } else if (blob) {
         hasAnyPage = true;
         const filename = `page-${i + 1}.jpg`;
-        zipEntries.push({ path: `images/pages/${comic.id}/${filename}`, data: await blobToUint8Array(blob) });
+        await addImage(`images/pages/${comic.id}/${filename}`, blob);
         pagePaths.push(`images/pages/${comic.id}/${filename}`);
       } else {
         pagePaths.push(existingStatic[i] || null);
@@ -1407,8 +1596,8 @@ async function exportAsZip() {
   // Subcategory tile images (e.g. a dedicated "Tigger" image) get
   // saved as their own file and referenced by path on whichever comic
   // represents that subcategory.
-  const subcatEntries = allEntries.filter(([key]) => key.startsWith("subcat::") && key.endsWith(":cover"));
-  for (const [key, blob] of subcatEntries) {
+  const subcatKeys = [...storedKeys].filter((key) => key.startsWith("subcat::") && key.endsWith(":cover"));
+  for (const key of subcatKeys) {
     const match = key.match(/^subcat::(.*)::(.*):cover$/);
     if (!match) continue;
     const [, category, name] = match;
@@ -1417,9 +1606,16 @@ async function exportAsZip() {
     if (!rep) continue;
     const target = updatedComics.find((c) => c.id === rep.id);
     if (!target) continue;
+    const tileDeployed = deployedPath(key, rep.subcategoryCoverImage);
+    if (tileDeployed) {
+      target.isSubcategoryCover = true;
+      target.subcategoryCoverImage = tileDeployed;
+      continue;
+    }
+    const blob = await blobsByKey.get(key);
     const safeName = `subcat-${category}-${name}`.replace(/[^a-z0-9-]+/gi, "-");
     const filename = `${safeName}.jpg`;
-    zipEntries.push({ path: `images/covers/${filename}`, data: await blobToUint8Array(blob) });
+    await addImage(`images/covers/${filename}`, blob);
     target.isSubcategoryCover = true;
     target.subcategoryCoverImage = `images/covers/${filename}`;
   }
@@ -1429,29 +1625,23 @@ async function exportAsZip() {
   // wallpapers aren't tied to any individual comic the way covers
   // and page images are.
   for (const slot of WALLPAPER_SLOTS) {
-    const blob = blobsByKey.get(wallpaperKey(slot));
+    const blob = await blobsByKey.get(wallpaperKey(slot));
     if (blob) {
-      zipEntries.push({ path: `images/wallpapers/wallpaper-${slot}.jpg`, data: await blobToUint8Array(blob) });
+      await addImage(`images/wallpapers/wallpaper-${slot}.jpg`, blob);
     }
   }
 
   const jsonText = JSON.stringify(updatedComics, null, 2);
   zipEntries.push({ path: "data/comics.json", data: new TextEncoder().encode(jsonText) });
 
-  exportBtn.textContent = "Compressing…";
-  const zipBlob = await createZipBlob(zipEntries);
-
-  const url = URL.createObjectURL(zipBlob);
-  const a = document.createElement("a");
-  a.href = url;
-  a.download = "comic-library-export.zip";
-  document.body.appendChild(a);
-  a.click();
-  a.remove();
-  URL.revokeObjectURL(url);
+  await flushPart(true);
 
   exportBtn.innerHTML = `${ICONS.upload} Export ZIP`;
   exportBtn.disabled = false;
+  if (allBtn) allBtn.disabled = false;
+  if (partNumber > 1) {
+    alert(`Exported in ${partNumber} ZIP files. Unzip all of them and merge every images/ folder into your project. data/comics.json is in the last one (part ${partNumber}) — use that one.`);
+  }
 }
 
 function openHistory() {
